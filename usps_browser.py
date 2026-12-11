@@ -28,6 +28,8 @@ import os
 import random
 import re
 import shutil
+import signal
+import subprocess
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -77,6 +79,70 @@ def _profile_copy_for(slug: str) -> str:
     carrier's WAF sees from us. Derives from _PROFILE_COPY, so a debug
     redirect (dbg_tid) still lands in its own tree."""
     return f"{_PROFILE_COPY}-{slug}"
+
+# Stuck-Chrome cleanup (P90). The watchdog in carriers._browser_slot can drop
+# a hung lookup but cannot stop its worker thread, and that thread's Chrome
+# keeps the carrier's profile copy locked (_acquire_profile_lock), so every
+# later lookup for that carrier was skipped as "busy" until someone quit the
+# window by hand. quit_stuck_browser ends exactly that Chrome: the one whose
+# --user-data-dir is THIS carrier's Packey profile copy. Chrome on any other
+# profile (the owner's own browser, another carrier's slot) never matches.
+# Once it is gone the hung Playwright call raises, its finally closes the
+# context and releases the profile lock, and the next lookup runs.
+def _list_processes() -> str:
+    """`ps` pid + full command line (-ww: never truncated). Empty on error."""
+    try:
+        return subprocess.run(["ps", "-axww", "-o", "pid=,command="],
+                              capture_output=True, text=True,
+                              timeout=10).stdout
+    except Exception:
+        return ""
+
+
+def _signal(pid: int, sig: int) -> bool:
+    """Send a signal; False when the process is already gone."""
+    try:
+        os.kill(pid, sig)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def _stuck_browser_pids(slug: str) -> List[int]:
+    flag = re.compile(r"--user-data-dir=" + re.escape(_profile_copy_for(slug))
+                      + r"(?:\s|$)")
+    pids = []
+    for line in _list_processes().splitlines():
+        pid_s, _, cmd = line.strip().partition(" ")
+        if not pid_s.isdigit() or int(pid_s) == os.getpid():
+            continue
+        if "--type=" in cmd:  # a helper (renderer, GPU…): exits with its browser
+            continue
+        if flag.search(cmd):
+            pids.append(int(pid_s))
+    return pids
+
+
+def quit_stuck_browser(slug: str, grace_s: float = 5.0) -> int:
+    """Quit the Chrome running on this carrier's Packey profile: a polite
+    SIGTERM, then SIGKILL for any still there after grace_s. Returns how many
+    were found. Never raises."""
+    try:
+        pids = _stuck_browser_pids(slug)
+        alive = [p for p in pids if _signal(p, signal.SIGTERM)]
+        deadline = time.monotonic() + grace_s
+        while alive and time.monotonic() < deadline:
+            time.sleep(0.25)
+            alive = [p for p in alive if _signal(p, 0)]
+        for p in alive:
+            _signal(p, signal.SIGKILL)
+        return len(pids)
+    except Exception as e:
+        LOGGER.warning("%s browser: could not quit the stuck Chrome: %s",
+                       _CARRIER_PAGES.get(slug, {}).get("label", slug),
+                       type(e).__name__)
+        return 0
+
 
 # Opt-in fixture capture (USPS_DEBUG_DIR): when set, an EMPTY browser result
 # saves the page text (redacted) so a carrier layout change becomes a

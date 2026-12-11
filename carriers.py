@@ -333,6 +333,19 @@ async def _acquire_browser_sem(slug: str) -> asyncio.Semaphore:
                 raise
 
 
+async def _quit_stuck_browser(slug: str) -> int:
+    """usps_browser.quit_stuck_browser off the event loop (it waits a few
+    seconds for Chrome to exit). 0 when playwright's module is unavailable
+    or anything goes wrong: the lock rebuild must happen regardless."""
+    try:
+        import usps_browser
+        return await asyncio.to_thread(usps_browser.quit_stuck_browser, slug)
+    except Exception as e:
+        logger.warning("%s browser: stuck-Chrome cleanup failed: %s",
+                       slug, type(e).__name__)
+        return 0
+
+
 @contextlib.asynccontextmanager
 async def _browser_slot(slug: str = "usps"):
     """Owns ONE carrier's browser lock for a lookup/batch (both
@@ -341,7 +354,10 @@ async def _browser_slot(slug: str = "usps"):
     carrier's lock is held by a hung worker that will never return: rebuild
     it instead of releasing, so later lookups queue on a fresh lock. Other
     carriers' slots are untouched. The abandoned worker thread cannot be
-    killed from Python; it is left to expire alone."""
+    killed from Python, but its Chrome can (P90): quitting the Chrome on this
+    carrier's profile makes the hung call raise, which frees the profile
+    lock. That happens BEFORE the rebuild, so no new lookup starts while the
+    stuck one still holds the profile."""
     sem = await _acquire_browser_sem(slug)
     hung = False
     try:
@@ -351,11 +367,12 @@ async def _browser_slot(slug: str = "usps"):
         raise
     finally:
         if hung:
+            quit_n = await _quit_stuck_browser(slug)
             _browser_sems[slug] = asyncio.Semaphore(_slot_depth())
             logger.warning("%s browser: a lookup stalled past its watchdog — "
-                           "rebuilt this carrier's browser lock so later "
-                           "lookups recover; a stuck Chrome process may "
-                           "linger until it is quit", slug)
+                           "quit %d stuck Chrome process(es) on this "
+                           "carrier's profile and rebuilt its browser lock "
+                           "so later lookups recover", slug, quit_n)
         else:
             sem.release()
 

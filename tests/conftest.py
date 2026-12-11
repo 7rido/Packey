@@ -53,6 +53,11 @@ def isolated_data_files(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DELIVERY_HISTORY_FILE",
                         tmp_path / "delivery_history.json")
     monkeypatch.setattr(config, "ADMIN_ALERTS", False)
+    # P90: no test may signal a real process. The stuck-Chrome cleanup sees
+    # an empty process list and a signal that does nothing, unless a test
+    # swaps in its own fakes.
+    monkeypatch.setattr(up, "_list_processes", lambda: "")
+    monkeypatch.setattr(up, "_signal", lambda pid, sig: False)
     import shop  # P88: the shop store is a live data file too
     monkeypatch.setattr(shop, "STATE_FILE", str(tmp_path / "shop_parcels.json"))
     monkeypatch.setattr(shop, "_parcels", {})
