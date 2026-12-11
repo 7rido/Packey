@@ -53,6 +53,12 @@ def isolated_data_files(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DELIVERY_HISTORY_FILE",
                         tmp_path / "delivery_history.json")
     monkeypatch.setattr(config, "ADMIN_ALERTS", False)
+    import shop  # P88: the shop store is a live data file too
+    monkeypatch.setattr(shop, "STATE_FILE", str(tmp_path / "shop_parcels.json"))
+    monkeypatch.setattr(shop, "_parcels", {})
+    monkeypatch.setattr(shop, "_due", {})
+    monkeypatch.setattr(shop, "_pending_pings", [])
+    monkeypatch.setattr(shop, "_last_refresh_at", 0.0)
     # Per-chat notification settings (screens.py) live in a repo-root file too.
     import screens
     monkeypatch.setattr(screens, "_SETTINGS_FILE", str(tmp_path / "chat_settings.json"))

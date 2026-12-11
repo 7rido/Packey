@@ -20,6 +20,7 @@ except ImportError:
 __all__ = [
     "FREE_PACKAGE_LIMIT", "FREE_INTL_LIMIT", "PRO_PACKAGE_LIMIT", "PRO_INTL_LIMIT",
     "OWNER_CHAT_IDS", "UNLIMITED", "ADMIN_ALERTS", "WEBHOOK_TOKEN",
+    "SHOP_API_TOKEN", "SHOP_API_PORT", "SHOP_ADMIN_URL", "SHOP_STUCK_DAYS",
     "FREE_REFRESH_INTERVAL", "PRO_REFRESH_INTERVAL", "PRO_PRICE_USD",
     "OFD_FAST_PRO", "OFD_FAST_FREE",
     "SUBSCRIPTION_DAYS", "PAYMENT_EXPIRY_SECONDS",
@@ -334,3 +335,20 @@ INIT_DATA_MAX_AGE = 3600  # reject replayed Telegram initData older than an hour
 MINIAPP_RATE_MAX = max(1, int(os.getenv("MINIAPP_RATE_MAX", "60")))
 MINIAPP_RATE_WINDOW = max(1.0, float(os.getenv("MINIAPP_RATE_WINDOW", "60")))
 _bot_token: Optional[str] = None
+
+# ── P88: shop tracking for 597.works ───────────────────────────────────────
+# The shop (597.works, on this same Mac) hands Packey the tracking numbers of its
+# shipped orders and reads their statuses back, over a SEPARATE listener on
+# 127.0.0.1:SHOP_API_PORT — never the Mini App port, which a public tunnel serves.
+# Unset or weak token = the feature is off (no listener, no loop): half-configured
+# is worse than off, the same rule as WEBHOOK_TOKEN.
+SHOP_API_TOKEN = (os.getenv("SHOP_API_TOKEN") or "").strip()
+if SHOP_API_TOKEN and not (len(SHOP_API_TOKEN) >= 32
+                           and re.fullmatch(r"[A-Za-z0-9_-]+", SHOP_API_TOKEN)):
+    SHOP_API_TOKEN = ""
+SHOP_API_PORT = int(os.getenv("SHOP_API_PORT") or "8091")
+# Where the owner's problem pings link to ("<url>/admin/orders/<order>").
+SHOP_ADMIN_URL = (os.getenv("SHOP_ADMIN_URL") or "https://597.works").strip().rstrip("/")
+# A shop parcel in transit with no new carrier event for this many days gets one
+# "stuck" ping to the owner.
+SHOP_STUCK_DAYS = max(1, int(os.getenv("SHOP_STUCK_DAYS") or "4"))

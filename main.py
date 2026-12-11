@@ -263,6 +263,7 @@ import screens as _screens  # noqa: E402
 # reads refresh.* qualified. The LOOKUP_* counters stay carriers-owned,
 # re-exported above.
 import refresh  # noqa: E402
+import shop  # noqa: E402  (P88: 597.works shipped-order tracking)
 from refresh import (  # noqa: E402,F401  (re-exports; see refresh.py docstring)
     ALERT_STATUSES, _apply_lookup, _log_17track_quota,
     _refresh_browser_batch,
@@ -2268,6 +2269,22 @@ async def main(token: str):
         logger.warning("\u26a0\ufe0f Mini App backend not started: %s", e)
         web_runner = None
 
+    # P88: the shop's private listener + loop (597.works' shipped orders). Its own
+    # port on 127.0.0.1 only — never the Mini App port, which a tunnel serves.
+    shop_runner: Optional[web.AppRunner] = None
+    _shop_task = None
+    if shop.enabled():
+        shop.load()
+        try:
+            shop_runner = web.AppRunner(shop.build_app())
+            await shop_runner.setup()
+            await web.TCPSite(shop_runner, "127.0.0.1", config.SHOP_API_PORT).start()
+            logger.info("\U0001f6cd\ufe0f Shop tracking listener on http://127.0.0.1:%d", config.SHOP_API_PORT)
+            _shop_task = asyncio.create_task(shop.run_loop())  # keep a reference
+        except OSError as e:
+            logger.warning("\u26a0\ufe0f Shop tracking not started: %s", e)
+            shop_runner = None
+
     # Populate the Telegram "☰ commands" menu (shown on the text-input bar).
     menu_commands = [BotCommand(command=name, description=desc)
                      for name, desc in MENU_ITEMS]
@@ -2370,6 +2387,11 @@ async def main(token: str):
         await bot.session.close()
         if web_runner is not None:
             await web_runner.cleanup()
+        if _shop_task is not None:
+            _shop_task.cancel()
+        if shop_runner is not None:
+            shop.save()
+            await shop_runner.cleanup()
 
 
 if __name__ == "__main__":

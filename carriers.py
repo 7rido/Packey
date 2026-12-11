@@ -17,6 +17,7 @@ come from storage as the same objects.
 import asyncio
 import collections
 import contextlib
+import contextvars
 import logging
 import os
 import random
@@ -34,6 +35,12 @@ import ship24  # Ship24 per-call fallback — optional AND paid; enabled via .en
 import config
 import storage
 from storage import track_sessions, _register_blocked_until
+
+# P88 (shop tracking): lookups made for 597.works' shipped orders must never spend
+# a billed call. The shop loop sets this for its own task (asyncio copies context
+# per task), so nothing else's lookups are affected and no signature changes.
+NO_PAID_LOOKUPS: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "packey_no_paid_lookups", default=False)
 
 # Browser-capable carriers: the slug list and labels come from usps_browser's
 # own table (one source of truth). usps_browser imports playwright lazily, so
@@ -1528,7 +1535,8 @@ async def _fetch_track_status_impl(tracking_id: str,
         logger.info("Ship24 skipped for %s: paid tier is Pro-only",
                     _sanitize_tracking_id(tracking_id))
 
-    if ship24.enabled() and is_pro is not False and not rate_limited_17track:
+    if (ship24.enabled() and is_pro is not False and not rate_limited_17track
+            and not NO_PAID_LOOKUPS.get()):
         # Last resort — and the only tier that costs money per lookup: every
         # free source above has already come up empty for this number, so one
         # billed call buys a real status instead of the "Unavailable" the user

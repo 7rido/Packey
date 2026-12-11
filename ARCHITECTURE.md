@@ -35,6 +35,7 @@ rest — deliberately no database.
 | `usps_api.py` (~140) | USPS OAuth API v3 client (template: thin async client, token cache) | Routing policy |
 | `usps_browser.py` (~1,100) | The spy browser: profile copy, stealth, per-carrier page handlers, json-watch, batch/sweep budgets | Scheduling (refresh decides when) |
 | `delivery_history.py` (~115) | The delivery ledger (training data for future predictions) — nothing user-visible reads it yet | Anything user-facing |
+| `shop.py` (~330) | P88: 597.works shipped-order tracking — its own encrypted store (`shop_parcels.json`), private listener on 127.0.0.1:`SHOP_API_PORT` (bearer token), its own loop (owner sources, never the paid tier), confirmed-delivery flag, owner problem pings | Anything in `track_sessions`; Telegram notices for normal changes; the Mini App port |
 | `share_links.py` (~155) | Mint/revoke share tokens | Rendering |
 | `botstate.py` (~20) | The live Bot handle + admin notify | Anything else — it is the cycle-breaker shim |
 | `webapp/index.html` | The Mini App client (single file, inline JS) | Server logic — it renders, never decides |
