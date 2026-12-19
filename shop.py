@@ -51,6 +51,9 @@ MAX_PARCELS = 200                 # the shop never ships this many at once
 LOOP_SECONDS = 30                 # how often the loop looks for due parcels
 CHECKS_PER_TICK = 10              # lookups per tick, so one tick stays short
 REFRESH_FLOOR_SECONDS = 120       # "check all now" can't be spammed into a lookup storm
+# P95: a failed look waits at least this long. The shared Unavailable lane retries a Pro number after 60 s, and a shop
+# look may open the carrier's page in (headless) Chrome, so a page that keeps failing must not start Chrome every minute.
+FAILED_RETRY_SECONDS = 900
 ORDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 NUMBER_RE = re.compile(r"^[A-Z0-9]{8,40}$")
 PROBLEM_STATUSES = {
@@ -236,6 +239,8 @@ def _schedule(number: str, info: dict) -> None:
     st = info.get("status") or "Pending"
     schedule_from = "Unavailable" if info.get("last_lookup_failed") else st
     secs = refresh.cadence_seconds(schedule_from, True)
+    if secs is not None and info.get("last_lookup_failed"):
+        secs = max(secs, FAILED_RETRY_SECONDS)   # P95: no Chrome-every-minute on a failing page
     if secs is None:
         secs = None if delivered_confirmed(info) else (refresh._delivered_verify_secs(info) or refresh.DELIVERY_VERIFY_SECS)
     _due[number] = float("inf") if secs is None else time.monotonic() + secs
@@ -258,7 +263,11 @@ async def check_one(number: str) -> None:
         rec["registered"] = True
     else:
         info = rec["info"]
-        status, carrier, source, detail = await carriers.fetch_track_status(number, is_pro=True)
+        # P95: allow_browser=True, as the first look (_register_and_fetch) and a Telegram command already do. Without it,
+        # USPS_BROWSER_ONDEMAND skipped the USPS page on every repeat look; with no USPS API keys and 17TRACK held back
+        # until after the browser, a USPS parcel got no source at all and froze on its first status (M-1015: "Info
+        # Received" for 8 days while USPS said Delivered). UPS/FedEx already read their page here (PRO_BROWSER_FIRST).
+        status, carrier, source, detail = await carriers.fetch_track_status(number, allow_browser=True, is_pro=True)
         if _parcels.get(number) is not rec:
             return
         # notify=None: no Telegram notice of any kind from the shared machinery.

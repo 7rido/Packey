@@ -261,3 +261,64 @@ def test_check_all_now_is_floored():
     assert shop.request_refresh() == 1 and shop._due[USPS] == 0.0
     shop._due[USPS] = time.monotonic() + 9999
     assert shop.request_refresh() == 0, "a second press within the floor does nothing"
+
+
+# ── P95: USPS parcels read the USPS page on repeat looks ─────────────────────
+
+def test_a_repeat_look_may_use_the_carrier_page(monkeypatch):
+    """M-1015 froze on "Info Received" for 8 days: repeat looks never allowed the browser, so with on-demand mode on,
+    no USPS API keys and 17TRACK held back until after the browser, a USPS parcel had no source at all."""
+    calls = []
+
+    async def _ff(number, allow_browser=None, is_pro=None):
+        calls.append((allow_browser, is_pro))
+        return "In Transit", _carrier(), "USPS Browser", "Arrived at USPS facility"
+    monkeypatch.setattr(refresh, "_register_and_fetch", _fake_register("Info Received", "17TRACK"))
+    monkeypatch.setattr(carriers, "fetch_track_status", _ff)
+    shop.sync([{"order": "M-1015", "number": USPS}])
+    asyncio.run(shop.check_one(USPS))            # first look (already allowed the browser)
+    asyncio.run(shop.check_one(USPS))            # repeat look
+    assert calls == [(True, True)], "a repeat shop look must allow the carrier page, as a Telegram command does"
+    assert shop._parcels[USPS]["info"]["status"] == "In Transit"
+
+
+def test_with_todays_settings_a_usps_repeat_look_reaches_the_usps_page(monkeypatch):
+    """The real routing with the live settings (on-demand on, no USPS keys): only the browser itself is faked."""
+    monkeypatch.setattr(carriers.config, "USPS_BROWSER_ONDEMAND", True)
+    monkeypatch.setattr(carriers.config, "USPS_BROWSER_TRACK", True)
+    monkeypatch.setattr(carriers.config, "USPS_API_USERID", None)
+    monkeypatch.setattr(carriers.usps_api, "enabled", lambda: False)
+    monkeypatch.setattr(carriers.config, "track17_api_key", "default_api_key")
+    pages = []
+
+    async def _browser(tracking_id, slug):
+        pages.append((tracking_id, slug))
+        return "Delivered", "Your item was delivered in or at the mailbox at 1:29 pm on December 17"
+    monkeypatch.setattr(carriers, "_check_browser", _browser)
+    monkeypatch.setattr(refresh, "_register_and_fetch", _fake_register("Info Received", "17TRACK"))
+    shop.sync([{"order": "M-1015", "number": USPS}])
+    asyncio.run(shop.check_one(USPS))            # first look (faked)
+
+    async def as_shop():
+        carriers.NO_PAID_LOOKUPS.set(True)
+        await shop.check_one(USPS)               # repeat look through the real routing
+    asyncio.run(as_shop())
+    info = shop._parcels[USPS]["info"]
+    assert pages and pages[-1][1] == "usps", "the USPS page must be read on a repeat shop look"
+    assert info["status"] == "Delivered" and info.get("source") == "USPS Browser"
+    assert not shop.delivered_confirmed(info), "a page read is a weak source: the verification series still runs"
+
+
+def test_a_failed_look_waits_at_least_15_minutes(monkeypatch):
+    monkeypatch.setattr(refresh, "_register_and_fetch", _fake_register("In Transit"))
+    monkeypatch.setattr(carriers, "fetch_track_status", _fake_fetch([
+        ("Unavailable", None, None), ("In Transit", "USPS Browser", "Arrived")]))
+    shop.sync([{"order": "M-1015", "number": USPS}])
+    asyncio.run(shop.check_one(USPS))            # register
+    before = time.monotonic()
+    asyncio.run(shop.check_one(USPS))            # fails
+    assert shop._parcels[USPS]["info"].get("last_lookup_failed")
+    assert shop._due[USPS] - before >= shop.FAILED_RETRY_SECONDS - 1, "a failing page must not be retried every minute"
+    asyncio.run(shop.check_one(USPS))            # works again: the normal lane, no floor
+    expected = refresh.cadence_seconds("In Transit", True)
+    assert abs((shop._due[USPS] - time.monotonic()) - expected) < 5
