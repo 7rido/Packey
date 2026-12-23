@@ -133,7 +133,7 @@ API endpoints (all require `Authorization: tma <initData>`):
 Packey routes each package to the cheapest available source:
 
 1. **Official APIs** — USPS Web Tools / API v3 (when configured)
-2. **Headless browser** — reads the carrier's own tracking page (USPS, UPS, FedEx, DHL) using a stealth Chromium session with cookie reuse
+2. **Headless browser** — reads the carrier's own tracking page (USPS, UPS, FedEx, DHL) using a stealth Chromium session with its own warmed-up profile; when a carrier stops being readable it tries another way and remembers what worked
 3. **17TRACK** — aggregator API, reserved for international posts and carriers without other sources
 4. **Ship24** — paid per-call fallback (~$0.05/lookup), only when everything else fails
 
@@ -184,7 +184,7 @@ python3 -m pytest tests/ -q
 
 - Tracking data is encrypted at rest with per-chat envelope encryption
 - Chat messages with package data auto-delete (`EPHEMERAL_TTL`, default 90s)
-- Notifications carry no package data — just "N packages changed" + a button
+- Notifications carry no package data — just "N packages changed" + a button. The exceptions name the package, so they are ephemeral (they delete themselves): delivery and out-for-delivery alerts, and the lost-package "funeral" notice with its resurrection follow-up
 - `/list` shows names and statuses only — no tracking numbers in chat history
 - Logs use masked chat IDs (`chat:xxxxxxxx`) and masked tracking numbers
 - Delivered packages are auto-purged after `RETENTION_DAYS` (default 14)

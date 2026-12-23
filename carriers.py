@@ -35,6 +35,7 @@ import ship24  # Ship24 per-call fallback — optional AND paid; enabled via .en
 import config
 import storage
 from storage import track_sessions, _register_blocked_until
+from wording import says_delivered
 
 # P88 (shop tracking): lookups made for 597.works' shipped orders must never spend
 # a billed call. The shop loop sets this for its own task (asyncio copies context
@@ -1086,6 +1087,10 @@ async def _check_ontrac_direct(tracking_id: str) -> Optional[str]:
         f"https://www.ontrac.com/trackingres.asp?tracking_number={tracking_id}",
         headers={"User-Agent": random_user_agent()},
     )
+    if resp.status_code != 200:
+        # A removed or blocked page still has words on it; none are a status.
+        logger.info("OnTrac: tracking page answered %s", resp.status_code)
+        return None
     text = resp.text.lower()
     if "delivered" in text:
         return "Delivered"
@@ -1105,7 +1110,7 @@ def _map_usps_status(track_summary: str) -> Optional[str]:
     text = unescape(re.sub(r"<[^>]+>", "", track_summary or "")).lower()
     if not text:
         return None
-    if "delivered" in text:
+    if says_delivered(text):
         return "Delivered"
     if "out for delivery" in text:
         return "Out for Delivery"
@@ -1113,7 +1118,8 @@ def _map_usps_status(track_summary: str) -> Optional[str]:
         return "Delivery Attempted"
     if "available for pickup" in text:
         return "Available for Pickup"
-    if "returned" in text or "exception" in text or "security alert" in text:
+    if ("returned" in text or "return to sender" in text or "exception" in text
+            or "security alert" in text):
         return "Exception"
     if ("label created" in text or "pre-shipment" in text or "awaiting item" in text
             or "label has been prepared" in text or "prepared for your item" in text

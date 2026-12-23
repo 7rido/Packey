@@ -66,7 +66,9 @@ PROBLEM_STATUSES = {
 _parcels: Dict[str, dict] = {}
 _due: Dict[str, float] = {}       # monotonic due time per number; inf = nothing to do
 _last_sync_at: Optional[str] = None
-_last_refresh_at = 0.0
+# None, not 0.0: time.monotonic() can be process-relative (it is on the system
+# Python 3.9), and 0.0 would then floor away the first press after a start.
+_last_refresh_at = None
 _pending_pings: List[tuple] = []  # (order, kind, text) — drained by the loop
 
 
@@ -221,7 +223,7 @@ def request_refresh() -> int:
     """'Run a tracking check': every watched parcel is due now (floored)."""
     global _last_refresh_at
     now = time.monotonic()
-    if now - _last_refresh_at < REFRESH_FLOOR_SECONDS:
+    if _last_refresh_at is not None and now - _last_refresh_at < REFRESH_FLOOR_SECONDS:
         return 0
     _last_refresh_at = now
     for number, rec in _parcels.items():
@@ -263,6 +265,7 @@ async def check_one(number: str) -> None:
         rec["registered"] = True
     else:
         info = rec["info"]
+        refresh._expect_browser_data(number, info)
         # P95: allow_browser=True, as the first look (_register_and_fetch) and a Telegram command already do. Without it,
         # USPS_BROWSER_ONDEMAND skipped the USPS page on every repeat look; with no USPS API keys and 17TRACK held back
         # until after the browser, a USPS parcel got no source at all and froze on its first status (M-1015: "Info

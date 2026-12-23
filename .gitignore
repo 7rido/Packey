@@ -25,6 +25,8 @@ admin_notify.json
 chat_settings.json
 sweep_state.json
 browser_throttle.json
+browser_approach.json
+shop_parcels.json
 ship24_counter.json
 intl_registrations.json
 *.corrupt

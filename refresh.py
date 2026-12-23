@@ -243,6 +243,12 @@ def _apply_lookup(info: dict, status: str, carrier: dict, source: str,
     no Bot, so the background loop does the sending."""
     old_status = info.get("status")
     old_detail = info.get("detail")
+    # "Pending" means this source has nothing on the number (17TRACK says it
+    # when the browser failed and it never registered a scan). That is no news
+    # about a parcel already seen moving: treat it like a failed read.
+    if (status == "Pending" and not force and old_status not in (None, "Pending")
+            and not old_status.startswith("Unavailable")):
+        status, source, detail = "Unavailable", "None", None
     # Captured before the transition overwrites it: for a record with no
     # added_at this is the last event we know of before the delivery, which is
     # the closest thing to a start time it has (see delivery_history.py).
@@ -371,6 +377,19 @@ def _apply_lookup(info: dict, status: str, carrier: dict, source: str,
                 _queue_lost_notice(*notify, "resurrect")
 
 
+def _expect_browser_data(tracking_id: str, info: dict) -> None:
+    """Tell the browser tier this number has shown a status before, so an empty
+    read of it means the reading failed rather than that there is nothing."""
+    status = str(info.get("status") or "")
+    if status in ("", "Pending") or status.startswith("Unavailable"):
+        return
+    try:
+        import usps_browser
+    except ImportError:
+        return
+    usps_browser.expect_data([tracking_id])
+
+
 async def _refresh_browser_batch(chat_id: int, tracking_ids: List[str]) -> Dict[str, dict]:
     """Check browser-capable numbers (USPS, UPS, ...) in ONE session per carrier
     (single profile copy and single context per carrier), then stitch the
@@ -393,6 +412,7 @@ async def _refresh_browser_batch(chat_id: int, tracking_ids: List[str]) -> Dict[
     by_slug: Dict[str, List[str]] = {}
     for t in ids:
         by_slug.setdefault(carriers.detect_carrier(t)["code"], []).append(t)
+        _expect_browser_data(t, storage.track_sessions[chat_id][t])
 
     async def _one_carrier(slug: str, group: List[str]) -> Dict[str, dict]:
         label = usps_browser.page_label(slug)
@@ -822,6 +842,7 @@ async def _check_one(chat_id: int, tracking_id: str, info: dict,
     """Look one package up, reschedule it from its fresh state, then return its
     chat_id when the change deserves a ping (None = no ping)."""
     old_status = info.get("status", "Pending")
+    _expect_browser_data(tracking_id, info)
     async with semaphore:
         new_status, carrier, source, detail = await carriers.fetch_track_status(
             tracking_id, is_pro=is_pro_tier)
@@ -1052,7 +1073,8 @@ async def _sweep_browser(now_mono: float) -> Dict[int, int]:
 # constant, and an extra probe after a restart is harmless.
 _CANARY_INTERVAL_S = 24 * 3600
 _CANARY_BAD = frozenset({"no_data", "parse_failed", "throttled", "blocked",
-                         "timeout", "aborted", "error"})
+                         "timeout", "aborted", "error", "no_profile",
+                         "no_playwright"})
 _last_canary_at: Optional[float] = None
 _canary_healthy: Dict[str, bool] = {}
 _canary_tasks = set()
@@ -1063,7 +1085,7 @@ def _canary_due(now_mono: float) -> bool:
             or now_mono - _last_canary_at >= _CANARY_INTERVAL_S)
 
 
-def _canary_tid_for(slug: str) -> Optional[str]:
+def _canary_tid_for(slug: str, moving_only: bool = False) -> Optional[str]:
     """The most recently checked live (non-terminal) package for this slug —
     a number that already carries data, so a healthy tier must answer ok."""
     best, best_at = None, ""
@@ -1072,6 +1094,9 @@ def _canary_tid_for(slug: str) -> Optional[str]:
             if carriers.detect_carrier(tid)["code"] != slug:
                 continue
             if info.get("status") in CADENCE_TERMINAL:
+                continue
+            if moving_only and info.get("status") not in ("In Transit",
+                                                          "Out for Delivery"):
                 continue
             stamp = str(info.get("last_checked") or "")
             if stamp >= best_at:        # ISO timestamps compare chronologically
@@ -1090,9 +1115,17 @@ async def _run_browser_canary() -> None:
         tid = _canary_tid_for(slug)
         if tid is None:
             continue                    # nothing live to probe it with
+        for pkgs in storage.track_sessions.values():
+            if tid in pkgs:
+                _expect_browser_data(tid, pkgs[tid])
         try:
-            await asyncio.to_thread(
-                usps_browser.get_browser_statuses, slug, [tid], 90)
+            # Same lock and watchdog as every other browser read, so a hung
+            # probe cannot sit on the carrier's profile for good.
+            async with carriers._browser_slot(slug):
+                await asyncio.wait_for(
+                    asyncio.to_thread(
+                        usps_browser.get_browser_statuses, slug, [tid], 90),
+                    timeout=carriers._BROWSER_BODY_TIMEOUT_S)
             outcome = usps_browser.get_last_outcome(tid) or "error"
         except Exception as e:
             logger.warning("canary: %s probe failed: %s", slug, e)
@@ -1100,6 +1133,8 @@ async def _run_browser_canary() -> None:
         results[slug] = (tid, outcome)
         await asyncio.sleep(0)          # yield between carriers
     for slug, (tid, outcome) in sorted(results.items()):
+        if outcome == "busy":
+            continue        # someone else was reading: says nothing either way
         healthy = outcome not in _CANARY_BAD
         prev = _canary_healthy.get(slug)
         _canary_healthy[slug] = healthy
@@ -1117,6 +1152,53 @@ async def _run_browser_canary() -> None:
                     f"may be silently missing. Try that carrier in a normal "
                     f"browser to see whether it's the site or the bot.")
         await botstate.notify_admins(text, key=f"canary-{slug}")
+
+
+_SURPRISE_TEXT = {
+    "word": "🔎 {label} used a status word Packey doesn't know: “{word}”. It "
+            "is shown in that package's detail; the status itself may lag.",
+    "rescued": "🔎 {label}'s tracking page couldn't be read but its data feed "
+               "could. Updates still work; the page may have changed.",
+    "unreadable": "🔎 {label}'s tracking page loaded but Packey couldn't make "
+                  "sense of it. It will try other ways at the next checks.",
+}
+
+
+async def _alert_browser_news() -> None:
+    """First signs that a carrier's site is changing, then the stuck notice."""
+    try:
+        import usps_browser
+    except ImportError:
+        return
+    for slug, kind, word in usps_browser.take_surprises():
+        await botstate.notify_admins(
+            _SURPRISE_TEXT[kind].format(
+                label=usps_browser.page_label(slug), word=word),
+            key=f"surprise-{slug}-{kind}-{word.lower()}")
+    await _alert_stuck_browsers()
+
+
+async def _alert_stuck_browsers() -> None:
+    """Every read approach for a carrier has failed: say so once. Only when a
+    live package of theirs has already moved — a label with no scan yet has
+    nothing to read, and that is not a broken tier."""
+    try:
+        import usps_browser
+    except ImportError:
+        return
+    for slug in usps_browser.browser_slugs():
+        if not usps_browser.is_stuck(slug):
+            continue
+        tid = _canary_tid_for(slug, moving_only=True)
+        if tid is None or not usps_browser.claim_stuck_alert(slug):
+            continue
+        label = usps_browser.page_label(slug)
+        await botstate.notify_admins(
+            f"🧭 Packey tried every way it knows to read {label} and none "
+            f"works. Their site has probably changed. To see what it gets, set "
+            f"USPS_DEBUG_DIR in .env, restart, and read the saved page. It "
+            f"keeps trying and recovers by itself if the site comes back.",
+            key=f"stuck-{slug}")
 
 
 def _schedule_browser_canary(now_mono: float) -> None:
@@ -1287,6 +1369,7 @@ async def background_updater():
             # this tick): alerts the operator when a carrier's browser tier
             # degrades or recovers.
             _schedule_browser_canary(now_mono)
+            await _alert_browser_news()
             await asyncio.sleep(60)  # tick once a minute; per-package due times gate work
         except Exception as e:
             logger.error("Background cycle error: %s", e)

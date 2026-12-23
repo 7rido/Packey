@@ -32,6 +32,8 @@ ub._PROFILE_COPY = os.path.expanduser("~/Library/Caches/carrier_smoke_profile")
 # WARN can be read instead of guessed at. dbg/ is gitignored.
 CAPTURE_DIR = os.path.join(ROOT, "dbg", "smoke")
 ub.USPS_DEBUG_DIR = ub.USPS_DEBUG_DIR or CAPTURE_DIR
+# The smoke test reads the way the bot currently does, but must not teach it.
+ub._APPROACH_STORE = os.path.join(CAPTURE_DIR, "browser_approach.json")
 
 # Placeholders. FedEx's public test number returns real shipment data, so it is
 # a full check; the others are format-valid fakes (page-load check only).

@@ -694,7 +694,13 @@ _OCR_SEPARATORS = str.maketrans({c: None for c in "-._·|–—/\\"})
 
 def _clean_candidate(raw: str) -> str:
     """A candidate as the gate should see it: no spaces, no separators."""
-    return raw.strip().upper().translate(_OCR_SEPARATORS).replace(" ", "")
+    cleaned = raw.strip().upper().translate(_OCR_SEPARATORS).replace(" ", "")
+    routed = _USPS_ROUTED.fullmatch(cleaned)
+    return routed.group(1) if routed else cleaned
+
+
+# "420" + ZIP (5 or 9 digits) + the 22-digit number a USPS label actually has.
+_USPS_ROUTED = re.compile(r"420(?:\d{9}|\d{5})(9[1-5]\d{20})")
 
 
 def get_chat_id(message: Message) -> int:

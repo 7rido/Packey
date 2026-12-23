@@ -18,7 +18,7 @@ MODULES = (
     "botstate.py", "carriers.py", "config.py", "delivery_history.py", "main.py",
     "miniapp.py", "phantom_link.py", "phantom_page.py", "pro.py", "refresh.py",
     "share_links.py", "ship24.py", "solana_tx.py", "storage.py", "ui.py",
-    "usps_api.py", "usps_browser.py",
+    "usps_api.py", "usps_browser.py", "wording.py",
 )
 
 # Deliberate, documented exceptions:

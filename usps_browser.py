@@ -30,8 +30,11 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from typing import Dict, List, Optional, Tuple
+
+from wording import says_delivered
 
 # Load .env here too — this module can be imported standalone (main.py also
 # loads it; load_dotenv is idempotent).
@@ -57,9 +60,11 @@ def _mask(tid: str) -> str:
 CHROME_PATH = (os.getenv("USPS_CHROME_PATH")
                or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 # VERIFIED by live probes (2026-10): the tier's Chrome never reads the
-# cloned Cookies file — it wants copy/Default/…, and Playwright launches
-# with --use-mock-keychain so real-Chrome-encrypted values can't decrypt
-# anyway. A VIRGIN profile delivered on its first session, so the trust this
+# cloned Cookies file. And it cannot be made to by moving the file or dropping
+# --use-mock-keychain: since Chrome 136 a non-default --user-data-dir uses a
+# different encryption key, so Chrome deletes every copied row on launch
+# (checked 2026-12-22 on Chrome 159, also with Chrome started by hand).
+# https://developer.chrome.com/blog/remote-debugging-port A VIRGIN profile delivered on its first session, so the trust this
 # tier needs comes from its own warm-up visit in a real-Chrome binary with
 # the UA/stealth below — not from copied cookies. The clone stays because
 # its ACCUMULATED warm-up state matters (deleting it per batch measurably
@@ -707,7 +712,8 @@ def _classify(zone: str, no_latest_update: bool = False,
         (("delivered",), "Delivered"),
         (("available for pickup",), "Available for Pickup"),
         (("notice left", "delivery attempted", "no authorized recipient", "redelivery"), "Delivery Attempted"),
-        (("returned", "undeliverable as addressed", "security alert", "exception"), "Exception"),
+        (("returned", "return to sender", "undeliverable as addressed", "security alert",
+          "exception"), "Exception"),
         # Movement checks come first so an accepted/arrived/in-transit parcel
         # never gets read as pre-scan just because "scanned" also appears
         # (e.g. "processed through a facility" mentioning a prior scan).
@@ -730,7 +736,11 @@ def _classify(zone: str, no_latest_update: bool = False,
         # newest-event text already failed to classify.
         checks = tuple(c for c in checks if c[1] != "Delivered")
     for needles, status in checks:
-        if any(n in t for n in needles):
+        if status == "Delivered":
+            # The word alone is not a delivery: "not yet been delivered".
+            if says_delivered(t):
+                return status
+        elif any(n in t for n in needles):
             return status
     return None
 
@@ -1057,17 +1067,22 @@ def _parse_ups_body(body: str, tid: str) -> Optional[Tuple[str, str]]:
         (("out for delivery",), "Out for Delivery"),
         (("delivered",), "Delivered"),
         (("available for pickup", "hold at"), "Available for Pickup"),
-        (("return to sender", "delivery attempted", "exception"), "Exception"),
-        (("in transit", "on the way", "departed", "arrived at", "loaded on"),
-         "In Transit"),
+        (("delivery attempted",), "Delivery Attempted"),
+        (("return to sender", "exception"), "Exception"),
+        (("in transit", "on the way", "departed", "arrived at", "loaded on",
+          "delay"), "In Transit"),
         (("we're preparing", "preparing your shipment", "label created",
           "order processed", "billing information"), "Info Received"),
     ):
-        if any(n in status_line for n in needles):
+        hit = (says_delivered(status_line) if name == "Delivered"
+               else any(n in status_line for n in needles))
+        if hit:
             status = name
             break
     if not status:
-        return None          # an unknown current-status word is never guessed
+        # An unknown current-status word is never guessed, only reported.
+        note_surprise("ups", "word", after.split("\n", 1)[0])
+        return None
 
     seg = after[len(after.split("\n", 1)[0]):]
     for end in ("View Package Location", "Show Details", "Proof of Delivery",
@@ -1078,12 +1093,26 @@ def _parse_ups_body(body: str, tid: str) -> Optional[Tuple[str, str]]:
     drop = {tid, "content_copy", "Copy Tracking Number", "check", "close",
             "Tracking number copied to clipboard.", "arrow_circle_right"}
     lines = [ln.strip() for ln in seg.splitlines() if ln.strip()]
+    # The 2026-12 layout prints its progress rail here as "<step>" followed by
+    # its state, every step, reached or not. The news is all above it.
+    rail = {"completed", "active", "inactive"}
+    for n in range(1, len(lines)):
+        if lines[n] in rail:
+            lines = lines[:n - 1]
+            break
     detail = " ".join(ln for ln in lines
                       if ln not in drop and ln.lower() not in drop)
+    if "delay" in status_line:
+        # A late parcel is still moving, so it stays In Transit; the lateness
+        # leads the detail, ahead of the page's own sentence about it.
+        # UPS mixes straight and curly quotes here, so match around them.
+        detail = re.sub(r"Check back here[^.]*\.|Latest Update", "", detail)
+        detail = "Delayed \u00b7 " + " ".join(detail.split())
     billed = re.search(r"Shipped / Billed On\s+([\d/]{8,10})", zone)
+    suffix = ""
     if billed and "billed" not in detail.lower():
-        detail = f"{detail} · Shipped / Billed On {billed.group(1)}"
-    detail = detail[:180].strip(" ,;:-—")
+        suffix = f" · Shipped / Billed On {billed.group(1)}"
+    detail = (detail[:180 - len(suffix)].rstrip() + suffix).strip(" ,;:-—")
     return status, detail
 
 
@@ -1131,19 +1160,26 @@ def _parse_ups_json(data: dict, tid: str) -> Optional[Tuple[str, str]]:
     # nameKey is camelCase inside a dotted key (cms.stapp.outForDelivery), so
     # compare on an alphanumeric-only lowercase form: both spellings collapse.
     flat = re.sub(r"[^a-z0-9]", "", flat.lower())
-    for needles, name in (
+    # "Not Delivered" squashes to "notdelivered": ask the unsquashed words.
+    denied = any("delivered" in w.lower() and not says_delivered(w) for w in (
+        str(td.get("packageStatus") or ""), str((pick or {}).get("name") or "")))
+    vocabulary = (
         (("outfordelivery",), "Out for Delivery"),
         # Before "delivered": cms.stapp.deliveredToUAP is "Ready for Customer
         # Pickup" and contains the word "delivered".
         (("availableforpickup", "holdat", "readyforcustomerpickup",
           "deliveredtouap"), "Available for Pickup"),
-        (("returntosender", "exception", "deliveryattempted"), "Exception"),
+        (("deliveryattempted",), "Delivery Attempted"),
+        (("returntosender", "exception"), "Exception"),
         (("delivered",), "Delivered"),
         (("intransit", "ontheway", "wehaveyourpackage", "dropoff",
           "departed", "arrivedat", "loadedon"), "In Transit"),
         (("orderreceived", "labelcreated", "preparing", "orderprocessed",
           "billinginformation"), "Info Received"),
-    ):
+    )
+    for needles, name in vocabulary:
+        if name == "Delivered" and denied:
+            continue
         if any(n in flat for n in needles):
             status = name
             break
@@ -1156,8 +1192,30 @@ def _parse_ups_json(data: dict, tid: str) -> Optional[Tuple[str, str]]:
                     td.get("packageStatus"),
                     [m.get("nameKey") for m in ms][:8])
         return None
+    # A word the map doesn't know ("Delay" over an "On the Way" progress bar)
+    # is often the real news. The status stays what the known fields say; the
+    # word leads the detail, and the operator hears it once.
+    known = [n for needles, _ in vocabulary for n in needles]
+    unfamiliar = ""
+    for word in (td.get("packageStatus"),
+                 ((pick or {}).get("subMilestone") or {}).get("supplementaryText")):
+        word = str(word or "").strip()
+        squashed = re.sub(r"[^a-z0-9]", "", word.lower())
+        if squashed and not any(n in squashed for n in known):
+            unfamiliar = word
+            break
     parts = []
-    if pick:
+    if unfamiliar:
+        if "delay" not in unfamiliar.lower():     # that one is understood
+            note_surprise("ups", "word", unfamiliar)
+        # Field names and enums only: enough to extend the map without a re-read.
+        LOGGER.info("UPS browser: unfamiliar status %r (code=%r bar=%r fields=%s)",
+                    _status_word(unfamiliar), td.get("packageStatusCode"),
+                    td.get("progressBarType"), ",".join(sorted(td))[:600])
+        parts = [unfamiliar, str(td.get("simplifiedText") or "").strip()]
+        parts += [str((pick or {}).get(k) or "").strip()
+                  for k in ("location", "date")]
+    elif pick:
         for key in ("name", "location", "date"):
             value = str(pick.get(key) or "").strip()
             if value:
@@ -1220,7 +1278,7 @@ def _parse_fedex_json_impl(data: dict, tid: str) -> Optional[Tuple[str, str]]:
     blob = " ".join(str(sd.get(k) or "")
                     for k in ("status", "description")).lower()
     blob = f"{blob} {str(sd.get('statusCode') or '').lower()}"
-    if "delivered" in blob:
+    if says_delivered(blob):
         status = "Delivered"
     elif "out for delivery" in blob or "on fedex vehicle" in blob:
         status = "Out for Delivery"
@@ -1302,7 +1360,7 @@ def _wtrk_status(q: dict) -> Optional[str]:
             return st
     text = " ".join(str(q.get(k) or "") for k in
                     ("keyStatus", "mainStatus", "lastScanStatus")).lower()
-    if "delivered" in text and "not delivered" not in text:
+    if says_delivered(text):
         return "Delivered"
     if "out for delivery" in text or "on fedex vehicle" in text:
         return "Out for Delivery"
@@ -1374,8 +1432,9 @@ def _parse_dhl_body(body: str, tid: str) -> Optional[Tuple[str, str]]:
         (("shipment delivered",), "Delivered"),
         (("shipment in transit", "shipment processed", "shipment departed"),
          "In Transit"),
-        (("shipment delivery attempted", "shipment returned",
-          "shipment on hold", "shipment delayed"), "Exception"),
+        (("shipment delivery attempted",), "Delivery Attempted"),
+        (("shipment returned", "shipment on hold", "shipment delayed"),
+         "Exception"),
         (("shipment information received", "shipment pending",
           "shipment pre-transit"), "Info Received"),
     ):
@@ -1767,14 +1826,211 @@ def _poll_page(page, cfg: dict, tid: str, slug: str, deadline: float
     return None
 
 
+# ── Self-adjusting approach ───────────────────────────────────────
+# Carriers keep moving, and the same request made the same way keeps failing.
+# Every past breakage was fixed by hand by flipping one of a few switches: a
+# warm or brand-new profile, the warm-up load, page or data feed first, which
+# URL. These ladders flip them automatically. A carrier that reads nothing
+# twice in a row is read the next way down at its NEXT SCHEDULED session, and
+# whatever works is remembered. Only HOW a read is made changes — never how
+# many or how often — and a refusal (403/429/block page) is not a reason to
+# switch: that is what the throttle's pause is for. Entry 0 is always the
+# normal way, so nothing changes while reads succeed. Each entry overrides
+# keys of the carrier's _CARRIER_PAGES row. This cannot write a parser for a
+# layout nobody has seen; claim_stuck_alert() is what says so.
+_APPROACHES = {
+    "usps": (
+        {},
+        {"fresh_profile": True},
+        {"fresh_profile": True, "skip_warmup": True},
+        {"fresh_profile": True,
+         "url": lambda tid: ("https://tools.usps.com/go/TrackConfirmAction"
+                             f"?tLabels={tid}")},
+    ),
+    "ups": (
+        {},
+        {"fresh_profile": True},
+        # The open suspicion about the data feed (it fires on the first load
+        # of a fresh profile, like FedEx's). Needs UPS_BROWSER_JSON=1; without
+        # it this entry is just a fresh profile with no warm-up.
+        {"fresh_profile": True, "skip_warmup": True, "prefer": "spy"},
+    ),
+    "fedex": (
+        {},                       # fresh profile, no warm-up, /fedextrack/
+        {"url": lambda tid: f"https://www.fedex.com/wtrk/track/?trknbr={tid}"},
+        {"skip_warmup": False},   # broke FedEx once; they may change it back
+    ),
+    "dhl": (
+        {},
+        {"fresh_profile": True},
+    ),
+}
+_FAILS_PER_STEP = 2      # one empty read is often just a slow or flaky page
+_APPROACH_REVISIT_S = 24 * 3600   # then give the normal way another chance
+_APPROACH_STORE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "browser_approach.json")
+_approach: Dict[str, dict] = {}
+_approach_lock = threading.Lock()   # carriers run in parallel threads
+
+
+def _load_approach_state() -> None:
+    """Restore what worked. A corrupt store just means starting from normal."""
+    try:
+        with open(_APPROACH_STORE) as fh:
+            raw = json.load(fh)
+        for slug, entry in raw.items():
+            _approach[slug] = {"good": int(entry.get("good") or 0),
+                               "fails": int(entry.get("fails") or 0),
+                               "alerted": entry.get("alerted") is True,
+                               "since": float(entry.get("since") or 0),
+                               "seen": [str(t) for t in entry.get("seen") or []]}
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+
+
+def _save_approach_state() -> None:
+    try:
+        tmp = _APPROACH_STORE + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(_approach, fh)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, _APPROACH_STORE)
+    except OSError:
+        pass
+
+
+def _approach_state(slug: str) -> dict:
+    return _approach.setdefault(
+        slug, {"good": 0, "fails": 0, "alerted": False, "since": 0})
+
+
+def _approach_index(slug: str) -> int:
+    state = _approach_state(slug)
+    return ((state["good"] + state["fails"] // _FAILS_PER_STEP)
+            % len(_APPROACHES.get(slug, ({},))))
+
+
+# Numbers a carrier is known to have information about (memory only). An empty
+# read of any other number says nothing: it may be mistyped, or not scanned yet.
+_HAS_DATA: set = set()
+
+
+def expect_data(tracking_ids) -> None:
+    _HAS_DATA.update(tracking_ids)
+
+
+def _record_approach(slug: str, index: int, chunk: List[str],
+                     results: dict) -> None:
+    """Learn from one finished session. An approach is at fault when a number
+    that has information reads as nothing, or when a fallback approach (not the
+    normal one) errors out — that one is as likely to be the cause as anything.
+    A refusal is the throttle's job."""
+    with _approach_lock:
+        state = _approach_state(slug)
+        _HAS_DATA.update(results)
+        if results:
+            if "unreadable:" in state.get("seen", []):
+                state["seen"].remove("unreadable:")
+                _save_approach_state()
+            before = dict(state)
+            now = time.time()
+            if index != state["good"]:
+                state["since"] = now
+            # A detour can be forced by one bad number, so it is not for ever:
+            # after a day the normal way is tried first again.
+            revisit = index and now - state.get("since", 0) > _APPROACH_REVISIT_S
+            state.update(good=0 if revisit else index, fails=0, alerted=False)
+            changed = state != before
+        else:
+            outcomes = {_LAST_OUTCOME.get(t) for t in chunk}
+            if is_throttled(slug) or "blocked" in outcomes:
+                return
+            unreadable = any(
+                t in _HAS_DATA
+                and _LAST_OUTCOME.get(t) in ("no_data", "parse_failed")
+                for t in chunk)
+            if not (unreadable or (index and outcomes & {"error", "timeout"})):
+                return
+            state["fails"] += 1
+            changed = True
+            if state["fails"] % _FAILS_PER_STEP == 0:
+                LOGGER.info("%s browser: %d reads in a row came back empty — "
+                            "trying another approach next time",
+                            page_label(slug), state["fails"])
+        if changed:
+            _save_approach_state()
+
+
+def is_stuck(slug: str) -> bool:
+    """True once every approach has had its turn and none read anything."""
+    return (_approach.get(slug, {}).get("fails", 0)
+            >= _FAILS_PER_STEP * len(_APPROACHES.get(slug, ({},))))
+
+
+def claim_stuck_alert(slug: str) -> bool:
+    """True exactly once per stuck spell, so the operator hears it once."""
+    with _approach_lock:
+        if not is_stuck(slug) or _approach[slug].get("alerted"):
+            return False
+        _approach[slug]["alerted"] = True
+        _save_approach_state()
+        return True
+
+
+# ── First signs of change ─────────────────────────────────────────
+# A read can succeed while the carrier is already drifting: an unfamiliar word,
+# or the data feed quietly covering for a page that no longer parses. Each is
+# told to the operator once. Only the carrier's own vocabulary travels: never a
+# number, and nothing long enough to be page text.
+_surprises: List[Tuple[str, str, str]] = []      # (slug, kind, word) to send
+
+
+def _status_word(text) -> str:
+    """The text if it could be a status word, else "" — short and digit-free,
+    so page text, numbers and addresses with numbers never travel."""
+    word = " ".join(str(text or "").split())
+    if len(word) > 40 or any(c.isdigit() for c in word):
+        return ""
+    return word
+
+
+def note_surprise(slug: str, kind: str, word: str = "") -> None:
+    """kind: "word" (vocabulary we don't know), "rescued" (page unread, feed
+    answered) or "unreadable" (page reached, nothing could be made of it)."""
+    word = _status_word(word)
+    if kind == "word" and not word:
+        return
+    with _approach_lock:
+        seen = _approach_state(slug).setdefault("seen", [])
+        tag = f"{kind}:{word.lower()}"
+        if tag in seen:
+            return
+        seen.append(tag)
+        del seen[:-60]
+        _surprises.append((slug, kind, word))
+        _save_approach_state()
+
+
+def take_surprises() -> List[Tuple[str, str, str]]:
+    with _approach_lock:
+        news, _surprises[:] = list(_surprises), []
+    return news
+
+
+_load_approach_state()
+
+
 def _check_batch_chunk_locked(chunk: List[str], timeout_budget: int,
                               slug: str = "usps",
                               headful: Optional[bool] = None
                               ) -> Dict[str, Tuple[str, str]]:
     """Run ONE browser session for a chunk (≤ USPS_BATCH_MAX numbers): a single
     profile snapshot + single context, visiting each widget in turn. The carrier
-    (warm-up page, per-number URL, parser) comes from _CARRIER_PAGES."""
-    cfg = _CARRIER_PAGES[slug]
+    (warm-up page, per-number URL, parser) comes from _CARRIER_PAGES, with the
+    current _APPROACHES entry laid over it."""
+    approach = _approach_index(slug)
+    cfg = dict(_CARRIER_PAGES[slug],
+               **_APPROACHES.get(slug, ({},))[approach])
     label = cfg["label"]
     spy = _spy_config(cfg)
     if spy:
@@ -1891,6 +2147,8 @@ def _check_batch_chunk_locked(chunk: List[str], timeout_budget: int,
                                     res, spy_empty = _spy_attempt(
                                         page, usable_spy, cfg, tid, slug, label,
                                         attempts_made)
+                                    if res:
+                                        note_surprise(slug, "rescued")
                             elif usable_spy:
                                 # Spy first (FedEx has no other signal; UPS only
                                 # in "first" mode): one navigation carries both.
@@ -1960,6 +2218,10 @@ def _check_batch_chunk_locked(chunk: List[str], timeout_budget: int,
                     pass
     except Exception as e:
         LOGGER.warning("%s browser: batch session failed: %s", label, type(e).__name__)
+    if any(t in _HAS_DATA and _LAST_OUTCOME.get(t) == "parse_failed"
+           for t in chunk):
+        note_surprise(slug, "unreadable")
+    _record_approach(slug, approach, chunk, results)
     return results
 
 

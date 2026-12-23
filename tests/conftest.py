@@ -28,6 +28,20 @@ import usps_browser as up
 
 
 @pytest.fixture(autouse=True)
+def no_live_credentials(monkeypatch):
+    """No test may spend a live lookup. config loads the operator's real .env,
+    so without this a test that reaches the dispatcher unstubbed sends real
+    requests: paid Ship24 calls and 17TRACK quota (both happened). A test that
+    needs a tier switched on sets its own fake key on top of this."""
+    for name in ("SHIP24_API_KEY", "USPS_CONSUMER_KEY", "USPS_CONSUMER_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(config, "track17_api_key", "default_api_key")
+    monkeypatch.setattr(config, "USPS_API_USERID", None)
+    monkeypatch.setattr(config, "USPS_API_PASSWORD", None)
+    monkeypatch.setattr(config, "USPS_BROWSER_TRACK", False)
+
+
+@pytest.fixture(autouse=True)
 def isolated_data_files(tmp_path, monkeypatch):
     """Every data file the bot writes goes to this test's tmp dir."""
     monkeypatch.setattr(main, "DATA_FILE", tmp_path / "track_data.json")
@@ -63,7 +77,7 @@ def isolated_data_files(tmp_path, monkeypatch):
     monkeypatch.setattr(shop, "_parcels", {})
     monkeypatch.setattr(shop, "_due", {})
     monkeypatch.setattr(shop, "_pending_pings", [])
-    monkeypatch.setattr(shop, "_last_refresh_at", 0.0)
+    monkeypatch.setattr(shop, "_last_refresh_at", None)
     # Per-chat notification settings (screens.py) live in a repo-root file too.
     import screens
     monkeypatch.setattr(screens, "_SETTINGS_FILE", str(tmp_path / "chat_settings.json"))
@@ -83,6 +97,10 @@ def isolated_data_files(tmp_path, monkeypatch):
     monkeypatch.setattr(up, "_THROTTLE_STORE", str(tmp_path / "throttle.json"))
     monkeypatch.setattr(up, "_throttled_until", {})
     monkeypatch.setattr(up, "_throttle_strikes", {})
+    monkeypatch.setattr(up, "_APPROACH_STORE", str(tmp_path / "approach.json"))
+    monkeypatch.setattr(up, "_approach", {})
+    monkeypatch.setattr(up, "_HAS_DATA", set())
+    monkeypatch.setattr(up, "_surprises", [])
     monkeypatch.setattr(up, "_LAST_OUTCOME", {})
     monkeypatch.setattr(up, "USPS_DEBUG_DIR", None)
     yield

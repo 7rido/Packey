@@ -14,6 +14,7 @@ Setup (one-time, ~10 min):
 Auth: OAuth2 client-credentials. Tokens are cached in-process and refreshed
 60s before expiry; a 401 forces one re-auth and retry.
 """
+import asyncio
 import logging
 import os
 import time
@@ -33,6 +34,7 @@ def _mask(tracking_id: str) -> str:
 
 TOKEN_URL_PATH = "/oauth2/v3/token"
 TRACKING_PATH = "/tracking/v3/tracking"
+RETRY_PAUSE_S = 1.0
 
 _token: Optional[str] = None
 _token_expires: float = 0.0
@@ -133,8 +135,15 @@ async def check_usps(tracking_id: str,
                 return None
             return text, (summary.get("statusCategory") or "").strip()
         except Exception as e:
-            if attempt == 2:
-                LOGGER.warning("USPS API lookup failed for %s: %s",
-                               _mask(tracking_id), e)
+            code = getattr(getattr(e, "response", None), "status_code", None)
+            passing = (isinstance(e, httpx.TransportError)
+                       or code == 429 or (code or 0) >= 500)
+            if passing and attempt == 1:
+                await asyncio.sleep(RETRY_PAUSE_S)
+                continue
+            # Type and code only: httpx puts the URL, and so the number, in the
+            # exception text.
+            LOGGER.warning("USPS API lookup failed for %s: %s %s",
+                           _mask(tracking_id), type(e).__name__, code or "")
             return None
     return None

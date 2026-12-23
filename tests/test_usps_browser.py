@@ -781,6 +781,7 @@ class TestSpyAsFallback:
         assert "PHOENIX, AZ, US" in res[self.TID][1]
         navs = [g for g in page.gotos if "tracknum" in g]
         assert len(navs) == 2, "page navigation + the fallback window's"
+        assert up.take_surprises() == [("ups", "rescued", "")], "and said so"
 
     def test_the_shipping_order_is_page_first(self):
         """Pin the shipped order and the no-data cost, so changing either is a
