@@ -37,7 +37,7 @@ import storage
 from storage import track_sessions, _register_blocked_until
 from wording import says_delivered
 
-# P88 (shop tracking): lookups made for 597.works' shipped orders must never spend
+# P88 (shop tracking): lookups made for the shop's shipped orders must never spend
 # a billed call. The shop loop sets this for its own task (asyncio copies context
 # per task), so nothing else's lookups are affected and no signature changes.
 NO_PAID_LOOKUPS: "contextvars.ContextVar[bool]" = contextvars.ContextVar(

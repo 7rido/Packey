@@ -1,6 +1,6 @@
-"""Shop tracking (P88): Packey watches the parcels of 597.works' shipped orders.
+"""Shop tracking (P88): Packey watches the parcels of your shop's shipped orders.
 
-The shop (597.works, running on this same Mac) owns the list. Every couple of
+The shop (running on this same machine) owns the list. Every couple of
 minutes it POSTs the full set of parcels it wants watched to /shop/sync and gets
 back each parcel's latest status. Packey reconciles: new numbers are added, numbers
 the shop no longer lists are dropped (delivered and confirmed, cancelled, a number
@@ -268,7 +268,7 @@ async def check_one(number: str) -> None:
         refresh._expect_browser_data(number, info)
         # P95: allow_browser=True, as the first look (_register_and_fetch) and a Telegram command already do. Without it,
         # USPS_BROWSER_ONDEMAND skipped the USPS page on every repeat look; with no USPS API keys and 17TRACK held back
-        # until after the browser, a USPS parcel got no source at all and froze on its first status (M-1015: "Info
+        # until after the browser, a USPS parcel got no source at all and froze on its first status (one parcel: "Info
         # Received" for 8 days while USPS said Delivered). UPS/FedEx already read their page here (PRO_BROWSER_FIRST).
         status, carrier, source, detail = await carriers.fetch_track_status(number, allow_browser=True, is_pro=True)
         if _parcels.get(number) is not rec:
@@ -296,8 +296,9 @@ def _note_problem(number: str, rec: dict) -> None:
     order = rec.get("order") or "?"
     what = (PROBLEM_STATUSES.get(kind)
             or f"no carrier movement for {config.SHOP_STUCK_DAYS}+ days")
-    text = (f"\U0001f4e6 597.works order {order}: {what}.\n"
-            f"{config.SHOP_ADMIN_URL}/admin/orders/{order}")
+    text = f"\U0001f4e6 Shop order {order}: {what}."
+    if config.SHOP_ADMIN_URL:
+        text += f"\n{config.SHOP_ADMIN_URL}/admin/orders/{order}"
     _pending_pings.append((order, kind, text))
 
 

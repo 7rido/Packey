@@ -1,4 +1,4 @@
-"""P88 — shop tracking for 597.works (shop.py).
+"""P88 — shop tracking (shop.py).
 
 What these pin down:
   * the listener refuses anything without the shared token, and validates input;
@@ -35,7 +35,7 @@ UPS = "1Z999AA10123456784"
 def _token(monkeypatch):
     monkeypatch.setattr(config, "SHOP_API_TOKEN", TOKEN)
     monkeypatch.setattr(config, "SHOP_STUCK_DAYS", 4)
-    monkeypatch.setattr(config, "SHOP_ADMIN_URL", "https://597.works")
+    monkeypatch.setattr(config, "SHOP_ADMIN_URL", "https://shop.example")
 
 
 def _carrier(name="USPS"):
@@ -80,8 +80,8 @@ def test_no_token_wrong_token_and_feature_off_are_all_refused(monkeypatch):
 def test_bad_input_is_refused_with_a_reason():
     # One unusable entry is skipped; the good ones are still followed.
     st, body = asyncio.run(_call("POST", "/shop/sync", {"watch": [
-        {"order": "JY-1", "number": "abc"}, {"order": "<b>", "number": USPS}, "junk",
-        {"order": "JY-2", "number": " 9400 1112-0620 0074 000001 "}]}))
+        {"order": "ORD-A", "number": "abc"}, {"order": "<b>", "number": USPS}, "junk",
+        {"order": "ORD-B", "number": " 9400 1112-0620 0074 000001 "}]}))
     assert st == 200 and body["skipped"] == 3 and body["watching"] == 1
     assert body["parcels"][0]["number"] == "9400111206200074000001"
     # A wrong shape is refused with a reason.
@@ -94,28 +94,28 @@ def test_bad_input_is_refused_with_a_reason():
 
 def test_sync_adds_drops_and_reports_every_parcel(tmp_path):
     st, body = asyncio.run(_call("POST", "/shop/sync", {"watch": [
-        {"order": "JY-1015", "number": USPS, "carrier": "USPS"},
-        {"order": "M-1014", "number": UPS.lower(), "carrier": "UPS"}]}))
+        {"order": "ORD-1", "number": USPS, "carrier": "USPS"},
+        {"order": "ORD-2", "number": UPS.lower(), "carrier": "UPS"}]}))
     assert st == 200 and body["watching"] == 2
     assert {p["number"] for p in body["parcels"]} == {USPS, UPS}
     assert all(p["status"] == "Pending" and p["deliveredConfirmed"] is False for p in body["parcels"])
     # The shop stops listing one (delivered / cancelled / corrected): it is dropped.
-    st, body = asyncio.run(_call("POST", "/shop/sync", {"watch": [{"order": "JY-1015", "number": USPS}]}))
+    st, body = asyncio.run(_call("POST", "/shop/sync", {"watch": [{"order": "ORD-1", "number": USPS}]}))
     assert body["watching"] == 1 and set(shop._parcels) == {USPS}
 
 
 def test_the_store_is_encrypted_and_survives_a_restart(monkeypatch):
     monkeypatch.setattr(config, "DATA_ENCRYPTION_KEY", "shop-test-key-" + "k" * 30)
-    shop.sync([{"order": "JY-1015", "number": USPS, "carrier": "USPS"}])
+    shop.sync([{"order": "ORD-1", "number": USPS, "carrier": "USPS"}])
     raw = open(shop.STATE_FILE, "rb").read()
-    assert USPS.encode() not in raw and b"JY-1015" not in raw, "tracking data must be encrypted at rest"
+    assert USPS.encode() not in raw and b"ORD-1" not in raw, "tracking data must be encrypted at rest"
     shop._parcels.clear()
     shop.load()
-    assert USPS in shop._parcels and shop._parcels[USPS]["order"] == "JY-1015"
+    assert USPS in shop._parcels and shop._parcels[USPS]["order"] == "ORD-1"
 
 
 def test_the_payload_is_an_allowlist():
-    shop.sync([{"order": "JY-1015", "number": USPS}])
+    shop.sync([{"order": "ORD-1", "number": USPS}])
     shop._parcels[USPS]["info"].update({"chat_secret": "x", "events": [1, 2]})
     p = shop.parcel_payload(USPS, shop._parcels[USPS])
     assert set(p) == {"order", "number", "status", "detail", "carrier", "lastEventAt",
@@ -144,7 +144,7 @@ def test_normal_status_changes_never_reach_telegram(monkeypatch):
         ("Delivered", "USPS API", "Delivered, front door, MEMPHIS TN")]))
     before = (list(refresh._pending_porch_pings), list(refresh._pending_ofd_alerts),
               list(refresh._pending_lost_notices))
-    shop.sync([{"order": "JY-1015", "number": USPS}])
+    shop.sync([{"order": "ORD-1", "number": USPS}])
     for _ in range(3):
         asyncio.run(shop.check_one(USPS))
         asyncio.run(shop._flush_pings())
@@ -159,7 +159,7 @@ def test_normal_status_changes_never_reach_telegram(monkeypatch):
 def test_an_official_delivered_is_confirmed_at_once(monkeypatch):
     monkeypatch.setattr(refresh, "_register_and_fetch", _fake_register("In Transit"))
     monkeypatch.setattr(carriers, "fetch_track_status", _fake_fetch([("Delivered", "USPS API", "Delivered")]))
-    shop.sync([{"order": "JY-1015", "number": USPS}])
+    shop.sync([{"order": "ORD-1", "number": USPS}])
     asyncio.run(shop.check_one(USPS))
     asyncio.run(shop.check_one(USPS))
     p = shop.parcel_payload(USPS, shop._parcels[USPS])
@@ -171,7 +171,7 @@ def test_a_weak_source_delivered_waits_for_the_verification_series(monkeypatch):
     monkeypatch.setattr(refresh, "_register_and_fetch", _fake_register("In Transit", "17TRACK"))
     monkeypatch.setattr(carriers, "fetch_track_status", _fake_fetch(
         [("Delivered", "17TRACK", "Delivered")] * (refresh.DELIVERY_VERIFY_ATTEMPTS + 1)))
-    shop.sync([{"order": "JY-1015", "number": UPS}])
+    shop.sync([{"order": "ORD-1", "number": UPS}])
     asyncio.run(shop.check_one(UPS))           # register: In Transit
     asyncio.run(shop.check_one(UPS))           # first Delivered claim (17TRACK)
     assert shop._parcels[UPS]["info"]["status"] == "Delivered"
@@ -186,7 +186,7 @@ def test_a_retracted_claim_is_not_confirmed(monkeypatch):
     monkeypatch.setattr(refresh, "_register_and_fetch", _fake_register("In Transit", "17TRACK"))
     monkeypatch.setattr(carriers, "fetch_track_status", _fake_fetch([
         ("Delivered", "17TRACK", "Delivered"), ("In Transit", "USPS API", "Arrived at facility")]))
-    shop.sync([{"order": "JY-1015", "number": USPS}])
+    shop.sync([{"order": "ORD-1", "number": USPS}])
     for _ in range(3):
         asyncio.run(shop.check_one(USPS))
     p = shop.parcel_payload(USPS, shop._parcels[USPS])
@@ -205,18 +205,18 @@ def test_a_failed_attempt_pings_the_owner_once_without_the_tracking_number(monke
     monkeypatch.setattr(carriers, "fetch_track_status", _fake_fetch([
         ("Delivery Attempted", "USPS API", "Notice left"),
         ("Delivery Attempted", "USPS API", "Notice left")]))
-    shop.sync([{"order": "JY-1015", "number": USPS}])
+    shop.sync([{"order": "ORD-1", "number": USPS}])
     for _ in range(3):
         asyncio.run(shop.check_one(USPS))
         asyncio.run(shop._flush_pings())
     assert len(bot.sent) == 1
     chat, text = bot.sent[0]
-    assert chat == 111 and "JY-1015" in text and "/admin/orders/JY-1015" in text
+    assert chat == 111 and "ORD-1" in text and "/admin/orders/ORD-1" in text
     assert USPS not in text
 
 
 def test_a_parcel_with_no_movement_for_days_is_stuck(monkeypatch):
-    shop.sync([{"order": "M-1014", "number": UPS}])
+    shop.sync([{"order": "ORD-2", "number": UPS}])
     rec = shop._parcels[UPS]
     old = (datetime.now(timezone.utc) - timedelta(days=5)).isoformat()
     rec["info"].update({"status": "In Transit", "last_event_at": old})
@@ -256,7 +256,7 @@ def test_shop_lookups_never_reach_the_paid_tier(monkeypatch):
 
 
 def test_check_all_now_is_floored():
-    shop.sync([{"order": "JY-1015", "number": USPS}])
+    shop.sync([{"order": "ORD-1", "number": USPS}])
     shop._due[USPS] = time.monotonic() + 9999
     assert shop.request_refresh() == 1 and shop._due[USPS] == 0.0
     shop._due[USPS] = time.monotonic() + 9999
@@ -266,7 +266,7 @@ def test_check_all_now_is_floored():
 # ── P95: USPS parcels read the USPS page on repeat looks ─────────────────────
 
 def test_a_repeat_look_may_use_the_carrier_page(monkeypatch):
-    """M-1015 froze on "Info Received" for 8 days: repeat looks never allowed the browser, so with on-demand mode on,
+    """ORD-3 froze on "Info Received" for 8 days: repeat looks never allowed the browser, so with on-demand mode on,
     no USPS API keys and 17TRACK held back until after the browser, a USPS parcel had no source at all."""
     calls = []
 
@@ -275,7 +275,7 @@ def test_a_repeat_look_may_use_the_carrier_page(monkeypatch):
         return "In Transit", _carrier(), "USPS Browser", "Arrived at USPS facility"
     monkeypatch.setattr(refresh, "_register_and_fetch", _fake_register("Info Received", "17TRACK"))
     monkeypatch.setattr(carriers, "fetch_track_status", _ff)
-    shop.sync([{"order": "M-1015", "number": USPS}])
+    shop.sync([{"order": "ORD-3", "number": USPS}])
     asyncio.run(shop.check_one(USPS))            # first look (already allowed the browser)
     asyncio.run(shop.check_one(USPS))            # repeat look
     assert calls == [(True, True)], "a repeat shop look must allow the carrier page, as a Telegram command does"
@@ -296,7 +296,7 @@ def test_with_todays_settings_a_usps_repeat_look_reaches_the_usps_page(monkeypat
         return "Delivered", "Your item was delivered in or at the mailbox at 1:29 pm on December 17"
     monkeypatch.setattr(carriers, "_check_browser", _browser)
     monkeypatch.setattr(refresh, "_register_and_fetch", _fake_register("Info Received", "17TRACK"))
-    shop.sync([{"order": "M-1015", "number": USPS}])
+    shop.sync([{"order": "ORD-3", "number": USPS}])
     asyncio.run(shop.check_one(USPS))            # first look (faked)
 
     async def as_shop():
@@ -313,7 +313,7 @@ def test_a_failed_look_waits_at_least_15_minutes(monkeypatch):
     monkeypatch.setattr(refresh, "_register_and_fetch", _fake_register("In Transit"))
     monkeypatch.setattr(carriers, "fetch_track_status", _fake_fetch([
         ("Unavailable", None, None), ("In Transit", "USPS Browser", "Arrived")]))
-    shop.sync([{"order": "M-1015", "number": USPS}])
+    shop.sync([{"order": "ORD-3", "number": USPS}])
     asyncio.run(shop.check_one(USPS))            # register
     before = time.monotonic()
     asyncio.run(shop.check_one(USPS))            # fails
