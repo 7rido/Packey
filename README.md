@@ -6,13 +6,15 @@ Packey runs as a single Python process on your own machine (no cloud, no databas
 
 ## Features
 
-- **Multi-carrier tracking** — USPS, UPS, FedEx, DHL, OnTrac, Royal Mail, China Post, and 1,600+ carriers via aggregators
+- **Multi-carrier tracking** — USPS, UPS, FedEx, DHL, Royal Mail, China Post, and 1,600+ carriers via aggregators
 - **Real-time notifications** — status changes ping your Telegram chat; delivery alerts with "Got it" / "Not home" buttons
 - **Privacy-first** — tracking data is encrypted at rest (AES, per-chat keys); chat messages with package data auto-delete after 90 seconds; logs carry no identifiers
 - **Headless browser tier** — reads statuses directly from carrier websites when APIs aren't available, with stealth techniques to avoid bot detection
+- **Adapts to carrier changes** — tries another way of reading when a page stops working, and warns the operator early
+- **Shop tracking (optional)** — a local-only endpoint that lets your own store follow its shipped orders
 - **Telegram Mini App** — a full package dashboard inside Telegram with theme-matching UI, mute/remove controls, and a payment sheet
 - **Pro tier with Solana payments** — optional paid subscriptions via USDC/USDT on Solana, with micro-tail amount matching (no memo needed)
-- **Smart source routing** — picks the cheapest/fastest source per carrier: official APIs → headless browser → 17TRACK → Ship24 (paid fallback)
+- **Smart source routing** — picks the cheapest/fastest source per carrier: official APIs → headless browser → 17TRACK (Pro) → Ship24 (Pro, paid fallback)
 - **Porch Guard** — delivery alerts with a re-ping if you don't acknowledge
 - **Encrypted backups** — automated snapshots with Keychain-based passphrase, verification on both pack and restore
 - **Operator tooling** — health canaries, admin alerts, carrier probes, payment reconciliation, and a smoke test suite
@@ -24,6 +26,10 @@ main.py              Bot commands + aiogram 3 handlers (composition root)
 ├── config.py        All env-driven constants
 ├── storage.py       Envelope encryption, atomic writes, per-chat locks
 ├── carriers.py      Carrier detection, source routing, 17TRACK/API clients
+├── wording.py       Decides whether carrier text really says "delivered"
+├── botstate.py      Live bot handle and operator alerts
+├── shop.py          Local listener and check loop for shop parcels
+├── delivery_history.py  Delivery log for future time estimates
 ├── refresh.py       Background poller, cadence rules, browser sweep, Porch Guard
 ├── pro.py           Free/Pro tiers, Solana payment engine, receipts
 ├── miniapp.py       aiohttp backend for the Mini App (/api/*)
@@ -88,6 +94,8 @@ All configuration lives in `.env`. See [`.env.example`](.env.example) for every 
 | **Mini App** | `MINI_APP_URL`, `MINI_APP_PORT` | Telegram Mini App dashboard |
 | **Pro / Payments** | `BOT_USDC_ADDRESS`, `PRO_PRICE_USD`, `SUBSCRIPTION_DAYS` | Solana-based subscriptions |
 | **Ship24** | `SHIP24_API_KEY`, `SHIP24_DAILY_MAX` | Paid last-resort lookups |
+| **Operator** | `OWNER_CHAT_IDS` | Who receives health and early-warning alerts |
+| **Shop** | `SHOP_API_TOKEN`, `SHOP_API_PORT`, `SHOP_STUCK_DAYS` | Optional shop parcel tracking |
 | **Privacy** | `EPHEMERAL_TTL`, `RETENTION_DAYS`, `LOST_AFTER_DAYS` | Data lifecycle and auto-deletion |
 
 ## Bot Commands
@@ -126,18 +134,48 @@ MINI_APP_URL=https://your-tunnel.trycloudflare.com
 The Mini App provides: package cards with status and carrier info, mute/remove controls, international package tracking (Pro), and the Solana payment sheet for Pro subscriptions.
 
 API endpoints (all require `Authorization: tma <initData>`):
-`/api/packages`, `/api/international`, `/api/me`, `/api/add`, `/api/rename`, `/api/remove`, `/api/mute`, `/api/create_invoice`, `/api/check_payment`, `/api/privacy`
+`/api/packages`, `/api/international`, `/api/add`, `/api/rename`, `/api/remove`, `/api/mute`, `/api/porch`, `/api/direction`, `/api/share`, `/api/share/revoke`, `/api/create_invoice`, `/api/check_payment`, `/api/privacy`
+
+A shared tracking link (`/share/<token>`) is the one public page: the token in the address is what grants access.
 
 ## How Tracking Works
 
-Packey routes each package to the cheapest available source:
+Packey asks the cheapest suitable source first:
 
-1. **Official APIs** — USPS Web Tools / API v3 (when configured)
-2. **Headless browser** — reads the carrier's own tracking page (USPS, UPS, FedEx, DHL) using a stealth Chromium session with its own warmed-up profile; when a carrier stops being readable it tries another way and remembers what worked
-3. **17TRACK** — aggregator API, reserved for international posts and carriers without other sources
-4. **Ship24** — paid per-call fallback (~$0.05/lookup), only when everything else fails
+1. **Official APIs** — USPS API v3 / Web Tools (when configured)
+2. **Headless browser** — reads the carrier's own tracking page (USPS, UPS, FedEx, DHL) using a stealth Chromium session with its own warmed-up profile. For Pro chats it is asked before 17TRACK
+3. **17TRACK** — aggregator API, Pro only: international posts, carriers without another source, and a backup when the sources above come up empty
+4. **Ship24** — paid per-call fallback (~$0.05/lookup), Pro only, when everything else fails
 
-The background poller checks packages on an adaptive cadence: delivery-day packages every 1–3 minutes, in-transit every 3–10 minutes, and delivered packages are never checked again (auto-purged after `RETENTION_DAYS`).
+OnTrac's public tracking page has moved, so Packey's own OnTrac reader currently returns nothing.
+
+### How often it checks
+
+| Status | Pro | Free |
+|---|---|---|
+| Out for delivery | 10 min | 30 min |
+| Delivery attempted | 30 min | 2 h |
+| Exception | 3 min | 3 min |
+| In transit | 2 h | 4 h |
+| Label created / Pending | 6 h | 12 h |
+| Failed lookup (retry) | 1 min | 10 min |
+
+Page reads are grouped into sessions at least five minutes apart (`USPS_SWEEP_MIN_GAP`). A package stops being checked once its delivery is confirmed, and is purged after `RETENTION_DAYS`.
+
+### When a carrier changes its site
+
+Carrier pages change often, so the browser tier does not rely on one way of reading:
+
+- If a package that already had a status reads as nothing twice in a row, the next scheduled check reads it another way (a fresh profile, a different page address, or for UPS the site's own data feed). What works is remembered. No extra requests are made.
+- When a carrier refuses outright (a block page or an error code), Packey pauses that carrier instead of trying other ways.
+- The operator (`OWNER_CHAT_IDS`) is told the first time a page stops making sense, a status word is unfamiliar, or the UPS data feed has to cover for the page.
+- UPS can also be read from its own data feed when the page fails (`UPS_BROWSER_JSON=1`). FedEx is read that way first.
+
+This cannot read a completely new page layout on its own, and it does not solve CAPTCHAs.
+
+## Shop Tracking (optional)
+
+With `SHOP_API_TOKEN` set, a listener on `127.0.0.1` (`SHOP_API_PORT`, default 8091) lets your own shop hand Packey the tracking numbers of shipped orders and read each parcel's status back. Shop parcels are stored encrypted in their own file, never use the paid tier, and the operator is told once when a parcel has a problem or sits still for `SHOP_STUCK_DAYS` (default 4).
 
 ## Backups
 
@@ -164,7 +202,7 @@ pip install -r requirements-dev.txt
 python3 -m pytest tests/ -q
 ```
 
-52 test files, ~1,200 tests covering: carrier detection, payment matching, privacy claims vs code, Mini App API contracts, browser tier behavior, encryption, and config surface checks.
+55 test files, ~1,250 tests covering: carrier detection, payment matching, privacy claims vs code, Mini App API contracts, browser tier behavior, encryption, and config surface checks.
 
 ## Scripts
 

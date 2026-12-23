@@ -303,3 +303,9 @@ def test_a_destination_inside_the_project_is_refused():
     out = _run("./tmpbackups_relative")
     assert out.returncode == 2, out.stdout
     assert not (ROOT / "tmpbackups_relative").exists()
+
+
+def test_shop_parcels_and_chat_settings_are_in_the_backup_list():
+    """Both are encrypted stores that only their own module knows the path of."""
+    text = SCRIPT.read_text()
+    assert "shop._path()" in text and "screens._settings_path()" in text

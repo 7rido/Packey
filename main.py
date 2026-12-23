@@ -263,7 +263,7 @@ import screens as _screens  # noqa: E402
 # reads refresh.* qualified. The LOOKUP_* counters stay carriers-owned,
 # re-exported above.
 import refresh  # noqa: E402
-import shop  # noqa: E402  (P88: 597.works shipped-order tracking)
+import shop  # noqa: E402  (P88: shop shipped-order tracking)
 from refresh import (  # noqa: E402,F401  (re-exports; see refresh.py docstring)
     ALERT_STATUSES, _apply_lookup, _log_17track_quota,
     _refresh_browser_batch,
@@ -2269,7 +2269,7 @@ async def main(token: str):
         logger.warning("\u26a0\ufe0f Mini App backend not started: %s", e)
         web_runner = None
 
-    # P88: the shop's private listener + loop (597.works' shipped orders). Its own
+    # P88: the shop's private listener + loop (shipped orders). Its own
     # port on 127.0.0.1 only — never the Mini App port, which a tunnel serves.
     shop_runner: Optional[web.AppRunner] = None
     _shop_task = None

@@ -336,8 +336,8 @@ MINIAPP_RATE_MAX = max(1, int(os.getenv("MINIAPP_RATE_MAX", "60")))
 MINIAPP_RATE_WINDOW = max(1.0, float(os.getenv("MINIAPP_RATE_WINDOW", "60")))
 _bot_token: Optional[str] = None
 
-# ── P88: shop tracking for 597.works ───────────────────────────────────────
-# The shop (597.works, on this same Mac) hands Packey the tracking numbers of its
+# ── P88: shop tracking for your own store ───────────────────────────────────────
+# The shop (running on this same machine) hands Packey the tracking numbers of its
 # shipped orders and reads their statuses back, over a SEPARATE listener on
 # 127.0.0.1:SHOP_API_PORT — never the Mini App port, which a public tunnel serves.
 # Unset or weak token = the feature is off (no listener, no loop): half-configured
@@ -347,8 +347,8 @@ if SHOP_API_TOKEN and not (len(SHOP_API_TOKEN) >= 32
                            and re.fullmatch(r"[A-Za-z0-9_-]+", SHOP_API_TOKEN)):
     SHOP_API_TOKEN = ""
 SHOP_API_PORT = int(os.getenv("SHOP_API_PORT") or "8091")
-# Where the owner's problem pings link to ("<url>/admin/orders/<order>").
-SHOP_ADMIN_URL = (os.getenv("SHOP_ADMIN_URL") or "https://597.works").strip().rstrip("/")
+# Where the owner's problem pings link to ("<url>/admin/orders/<order>"); blank = no link.
+SHOP_ADMIN_URL = (os.getenv("SHOP_ADMIN_URL") or "").strip().rstrip("/")
 # A shop parcel in transit with no new carrier event for this many days gets one
 # "stuck" ping to the owner.
 SHOP_STUCK_DAYS = max(1, int(os.getenv("SHOP_STUCK_DAYS") or "4"))
