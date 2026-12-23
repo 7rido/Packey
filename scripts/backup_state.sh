@@ -333,7 +333,7 @@ trap 'rc=$?; if [ "$rc" -ne 0 ] && [ "${PLAINTEXT:-0}" != "1" ] && [ -f "$DEST/.
 FILES="$(python3 - <<'PY'
 import sys
 sys.path.insert(0, ".")
-import config, main, miniapp, botstate
+import config, main, miniapp, botstate, screens, shop
 paths = [config.DATA_FILE, config.PRO_USERS_FILE, config.REFRESH_LIMITS_FILE,
          config.PENDING_PAYMENTS_FILE, config.PRO_RECEIPTS_FILE,
          config.PRO_EXPIRY_WARNED_FILE,
@@ -341,7 +341,7 @@ paths = [config.DATA_FILE, config.PRO_USERS_FILE, config.REFRESH_LIMITS_FILE,
          config.INTL_REGISTRATIONS_FILE, config.SHARE_LINKS_FILE,
          config.DELIVERY_HISTORY_FILE, config.SHIP24_COUNTER_FILE,
          main.REG_COOLDOWN_FILE, miniapp._miniapp_url_state_path(),
-         botstate._state_path()]
+         botstate._state_path(), screens._settings_path(), shop._path()]
 print("\n".join(str(p) for p in paths if p.exists()))
 PY
 )"
